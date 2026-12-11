@@ -9,7 +9,7 @@ use futures::{StreamExt, TryStreamExt, executor::block_on};
 use k8s_openapi::{
     api::core::v1::{
         Container, ContainerState, ContainerStateTerminated, ContainerStatus, HostPathVolumeSource,
-        Node, Pod, PodSpec, PodStatus, Toleration, Volume, VolumeMount,
+        Node, Pod, PodSpec, PodStatus, SecurityContext, Toleration, Volume, VolumeMount,
     },
     apimachinery::pkg::apis::meta::v1::{Status, Time},
     jiff::Timestamp,
@@ -304,6 +304,10 @@ impl HostLogs {
                         mount_path: "/host".into(),
                         ..Default::default()
                     }]),
+                    security_context: Some(SecurityContext {
+                        privileged: Some(true),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 }],
                 volumes: Some(vec![Volume {
@@ -546,6 +550,13 @@ mod test {
         assert_eq!(debug_container.command, None);
         assert_eq!(debug_container.stdin, Some(true));
         assert_eq!(debug_container.tty, Some(true));
+        assert_eq!(
+            debug_container
+                .security_context
+                .as_ref()
+                .and_then(|context| context.privileged),
+            Some(true)
+        );
     }
 
     #[test]
