@@ -30,7 +30,7 @@ use crate::{
     gather::{
         config::{
             Config, ConfigFromConfigMap, GatherMode, KubeconfigFile, KubeconfigSecretLabel,
-            KubeconfigSecretNamespaceName, RunDuration, Secrets, SecretsFile,
+            KubeconfigSecretNamespaceName, RunDuration, Secrets, SecretsFile, logs_window,
         },
         log::HostLog,
         server::Server,
@@ -300,6 +300,7 @@ impl GatherSettings {
             },
             secrets_file: other.secrets_file.or(self.secrets_file.clone()),
             duration: other.duration.or(self.duration),
+            logs_since: other.logs_since.or(self.logs_since),
             systemd_units: if other.systemd_units.is_empty() {
                 self.systemd_units.clone()
             } else {
@@ -398,6 +399,16 @@ pub struct GatherSettings {
         value_parser = |arg: &str| -> Result<RunDuration> {Ok(RunDuration::try_from(arg)?)})]
     #[serde(default)]
     pub duration: Option<RunDuration>,
+
+    /// Only collect pod logs and systemd unit logs newer than this duration.
+    /// Defaults to collecting the full logs. Only applies to collect mode.
+    ///
+    /// Example:
+    ///     --logs-since=720h
+    #[arg(long, value_name = "DURATION",
+        value_parser = |arg: &str| -> Result<RunDuration> {Ok(RunDuration::try_from(arg)?)})]
+    #[serde(default)]
+    pub logs_since: Option<RunDuration>,
 
     /// Name of the kubelet systemd unit.
     ///
@@ -1039,6 +1050,11 @@ impl GatherCommands {
                 .map(Into::into)
                 .collect(),
             duration: self.settings.duration.unwrap_or_default(),
+            logs_since: self
+                .settings
+                .logs_since
+                .map(Into::into)
+                .and_then(logs_window),
             systemd_units: self.settings.systemd_units.clone(),
             debug_pod: self.settings.debug_pod.clone(),
             disable_additional_logs: self.additional_logs.disable,

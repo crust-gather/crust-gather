@@ -190,6 +190,7 @@ mod test {
                     mode: GatherMode::Collect,
                     additional_logs: Vec::default(),
                     duration: "1m".try_into().unwrap(),
+                    logs_since: None,
                     systemd_units: Vec::default(),
                     debug_pod: DebugPod::default(),
                     disable_additional_logs: false,

@@ -2,7 +2,7 @@ use std::fmt::Display;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs};
 
 use base64::prelude::*;
@@ -367,6 +367,22 @@ impl Default for RunDuration {
     }
 }
 
+impl From<RunDuration> for Duration {
+    fn from(value: RunDuration) -> Self {
+        value.0.into()
+    }
+}
+
+/// The API server rejects `sinceSeconds` below 1, and journalctl rejects cutoffs
+/// before the Unix epoch, so a window reaching past the epoch collects everything.
+#[must_use]
+pub fn logs_window(since: Duration) -> Option<Duration> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    (since < elapsed).then(|| since.max(Duration::from_secs(1)))
+}
+
 impl Display for RunDuration {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0)
@@ -389,6 +405,7 @@ pub struct Config {
     pub mode: GatherMode,
     pub additional_logs: Vec<CustomLog>,
     pub duration: RunDuration,
+    pub logs_since: Option<Duration>,
     pub systemd_units: Vec<String>,
     pub debug_pod: DebugPod,
     pub extension: Extension,
@@ -573,6 +590,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn logs_window_limits() {
+        assert_eq!(
+            logs_window(Duration::from_millis(500)),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            logs_window(Duration::from_secs(86_400)),
+            Some(Duration::from_secs(86_400))
+        );
+        assert_eq!(logs_window(Duration::from_secs(876_000 * 3600)), None);
+    }
+
+    #[test]
     fn test_secrets_empty() {
         let secrets: Secrets = vec![].into();
 
@@ -659,6 +689,7 @@ mod tests {
             mode: GatherMode::Collect,
             duration: "10s".try_into().unwrap(),
             additional_logs: Vec::default(),
+            logs_since: None,
             systemd_units: Vec::default(),
             debug_pod: DebugPod::default(),
             disable_additional_logs: false,
@@ -699,6 +730,7 @@ mod tests {
             mode: GatherMode::Collect,
             secrets: Secrets::default(),
             additional_logs: Vec::default(),
+            logs_since: None,
             systemd_units: Vec::default(),
             debug_pod: DebugPod::default(),
             disable_additional_logs: false,
@@ -737,6 +769,7 @@ mod tests {
             mode: GatherMode::Collect,
             secrets: Secrets::default(),
             additional_logs: Vec::default(),
+            logs_since: None,
             systemd_units: Vec::default(),
             debug_pod: DebugPod::default(),
             disable_additional_logs: false,
@@ -808,6 +841,7 @@ mod tests {
             mode: GatherMode::Collect,
             secrets: Secrets::default(),
             additional_logs,
+            logs_since: None,
             systemd_units: Vec::default(),
             debug_pod: DebugPod::default(),
             disable_additional_logs: false,

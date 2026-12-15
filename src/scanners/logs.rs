@@ -1,6 +1,7 @@
 use std::{
     fmt::{self, Debug, Display},
     sync::Arc,
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -57,6 +58,7 @@ pub struct Logs {
     pub collectable: Objects<Pod>,
     pub group: LogSelection,
     pub skip_logs_collection: bool,
+    pub logs_since: Option<Duration>,
 }
 
 impl Debug for Logs {
@@ -70,9 +72,20 @@ impl Logs {
     pub fn new(config: Config, group: LogSelection) -> Self {
         Self {
             skip_logs_collection: config.skip_logs_collection,
+            logs_since: config.logs_since,
             collectable: Objects::new_typed(config),
             group,
         }
+    }
+}
+
+fn log_params(group: LogSelection, container: String, since: Option<Duration>) -> LogParams {
+    LogParams {
+        container: Some(container),
+        since_seconds: since.map(|since| since.as_secs().try_into().unwrap_or(i64::MAX)),
+        since_time: since.is_none().then(Timestamp::default),
+        timestamps: true,
+        ..group.into()
     }
 }
 
@@ -116,12 +129,7 @@ impl Collect<Pod> for Logs {
             )
             .logs(
                 pod.name_any().as_str(),
-                &LogParams {
-                    container: Some(container_name.clone()),
-                    since_time: Some(Timestamp::default()),
-                    timestamps: true,
-                    ..self.group.clone().into()
-                },
+                &log_params(self.group.clone(), container_name.clone(), self.logs_since),
             )
             .await
             {
@@ -190,7 +198,27 @@ mod test {
         scanners::{interface::Collect, logs::LogSelection, objects::Objects},
     };
 
-    use super::Logs;
+    use super::{Logs, log_params};
+
+    #[test]
+    fn log_params_since() {
+        let params = log_params(
+            LogSelection::Previous,
+            "test".into(),
+            Some(Duration::from_secs(3600)),
+        );
+        assert_eq!(params.since_seconds, Some(3600));
+        assert_eq!(params.since_time, None);
+        assert!(params.previous);
+
+        let params = log_params(LogSelection::Current, "test".into(), None);
+        assert_eq!(params.since_seconds, None);
+        assert_eq!(
+            params.since_time,
+            Some(k8s_openapi::jiff::Timestamp::default())
+        );
+        assert!(!params.previous);
+    }
 
     #[tokio::test]
     async fn collect_logs() {
@@ -235,6 +263,7 @@ mod test {
         let file_path = tmp_dir.path().join("crust-gather-test");
         let repr = Logs {
             skip_logs_collection: false,
+            logs_since: None,
             collectable: Objects::new_typed(Config {
                 skip_logs_collection: false,
                 client: test_env.client().expect("client"),
@@ -253,6 +282,7 @@ mod test {
                 mode: GatherMode::Collect,
                 additional_logs: Vec::default(),
                 duration: "1m".try_into().unwrap(),
+                logs_since: None,
                 systemd_units: Vec::default(),
                 debug_pod: DebugPod::default(),
                 disable_additional_logs: false,

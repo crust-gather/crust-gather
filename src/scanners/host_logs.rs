@@ -2,6 +2,7 @@ use std::{
     fmt::{self, Debug},
     ops::Deref,
     sync::Arc,
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -108,12 +109,7 @@ impl From<Config> for HostLogs {
     fn from(value: Config) -> Self {
         let mut logs = value.additional_logs.clone();
         for systemd_unit in &value.systemd_units {
-            logs.push(CustomLog {
-                path: systemd_unit.clone(),
-                command: format!(
-                    "chroot /host /bin/sh <<\"EOT\"\njournalctl -u {systemd_unit}\nEOT"
-                ),
-            });
+            logs.push(systemd_unit_log(systemd_unit, value.logs_since));
         }
 
         Self {
@@ -122,6 +118,18 @@ impl From<Config> for HostLogs {
             disabled: value.disable_additional_logs,
             collectable: Objects::new_typed(value),
         }
+    }
+}
+
+fn systemd_unit_log(systemd_unit: &str, since: Option<Duration>) -> CustomLog {
+    let since = since
+        .map(|since| format!(" --since=-{}s", since.as_secs()))
+        .unwrap_or_default();
+    CustomLog {
+        path: systemd_unit.into(),
+        command: format!(
+            "chroot /host /bin/sh <<\"EOT\"\njournalctl -u {systemd_unit}{since}\nEOT"
+        ),
     }
 }
 
@@ -505,6 +513,7 @@ mod test {
             mode: GatherMode::Collect,
             additional_logs: Vec::default(),
             duration: "1m".try_into().unwrap(),
+            logs_since: None,
             systemd_units: Vec::default(),
             debug_pod: DebugPod {
                 namespace: Some("default".into()),
@@ -580,6 +589,18 @@ mod test {
             ..Default::default()
         }]);
         assert!(!HostLogs::pod_ready(&pod));
+    }
+
+    #[test]
+    fn systemd_unit_log_since() {
+        assert_eq!(
+            systemd_unit_log("kubelet", None).command,
+            "chroot /host /bin/sh <<\"EOT\"\njournalctl -u kubelet\nEOT"
+        );
+        assert_eq!(
+            systemd_unit_log("kubelet", Some(Duration::from_secs(3600))).command,
+            "chroot /host /bin/sh <<\"EOT\"\njournalctl -u kubelet --since=-3600s\nEOT"
+        );
     }
 
     #[test]
