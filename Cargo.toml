@@ -32,7 +32,7 @@ async-stream = "0.3.6"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["fmt", "env-filter"] }
 chrono = { version = "0.4.45", features = ["now", "serde"] }
-oci-client = "0.18.0"
+oci-client = "0.20.0"
 hex = "0.4.3"
 sha2 = "0.11.1"
 cached = { version = "4.1.1", features = ["async"] }
