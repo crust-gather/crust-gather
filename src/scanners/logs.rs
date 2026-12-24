@@ -121,8 +121,21 @@ impl Collect<Pod> for Logs {
             return Ok(representations);
         };
 
-        for container in &spec.containers {
-            let container_name = container.name.clone();
+        let container_names = spec
+            .init_containers
+            .iter()
+            .flatten()
+            .chain(&spec.containers)
+            .map(|container| &container.name)
+            .chain(
+                spec.ephemeral_containers
+                    .iter()
+                    .flatten()
+                    .map(|container| &container.name),
+            )
+            .cloned();
+
+        for container_name in container_names {
             let logs = match Api::<Pod>::namespaced(
                 self.get_api().into(),
                 pod.namespace().unwrap_or_default().as_ref(),
@@ -134,10 +147,10 @@ impl Collect<Pod> for Logs {
             .await
             {
                 Ok(logs) => Ok(logs),
-                // If a 400 error occurs, returns the current representations, as that indicates no logs exist.
+                // A 400 error indicates that no logs exist for this container.
                 Err(kube::Error::Api(status)) if status.code == 400 => {
-                    tracing::info!("No logs found");
-                    return Ok(representations);
+                    tracing::info!("No logs found for container {container_name}");
+                    continue;
                 }
                 e => e,
             }
@@ -173,13 +186,15 @@ impl Collect<Pod> for Logs {
 #[cfg(test)]
 mod test {
     use crate::scanners::interface::Extension;
+    use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
 
+    use actix_web::{App, HttpResponse, HttpServer, web};
     use backon::{ConstantBuilder, Retryable};
     use k8s_openapi::{api::core::v1::Pod, serde_json};
-    use kube::Api;
     use kube::core::params::PostParams;
+    use kube::{Api, Client};
     use tempfile::TempDir;
     use tokio::time::timeout;
 
@@ -218,6 +233,97 @@ mod test {
             Some(k8s_openapi::jiff::Timestamp::default())
         );
         assert!(!params.previous);
+    }
+
+    /// Answers log requests like an API server for a pod in which only some containers have logs.
+    async fn pod_logs(query: web::Query<HashMap<String, String>>) -> HttpResponse {
+        match query["container"].as_str() {
+            container @ ("sidecar" | "waiting") => {
+                HttpResponse::BadRequest().json(serde_json::json!({
+                    "kind": "Status",
+                    "apiVersion": "v1",
+                    "status": "Failure",
+                    "message": format!("container {container} has no logs"),
+                    "reason": "BadRequest",
+                    "code": 400,
+                }))
+            }
+            container => HttpResponse::Ok().body(format!("log of {container}")),
+        }
+    }
+
+    #[actix_web::test]
+    async fn collect_logs_of_every_container() {
+        let server = HttpServer::new(|| {
+            App::new().route(
+                "/api/v1/namespaces/default/pods/test/log",
+                web::get().to(pod_logs),
+            )
+        })
+        .workers(1)
+        .bind(("127.0.0.1", 0))
+        .expect("bind");
+        let url = format!("http://{}", server.addrs()[0]);
+        actix_web::rt::spawn(server.run());
+        let client =
+            Client::try_from(kube::Config::new(url.parse().expect("url"))).expect("client");
+
+        let pod: Pod = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "test", "namespace": "default" },
+            "spec": {
+                "initContainers": [{ "name": "init" }],
+                "containers": [{ "name": "sidecar" }, { "name": "app" }, { "name": "waiting" }],
+                "ephemeralContainers": [{ "name": "debugger" }],
+            }
+        }))
+        .expect("Serialize");
+
+        let tmp_dir = TempDir::new().expect("failed to create temp dir");
+        let writer = Writer::new(
+            &Archive::new(tmp_dir.path().join("crust-gather-test")),
+            &Encoding::Path,
+            None,
+            None,
+            DEFAULT_OCI_BUFFER_SIZE,
+        )
+        .await
+        .expect("failed to create builder");
+        let logs = Logs::new(
+            Config {
+                skip_logs_collection: false,
+                client,
+                filter: Arc::new(FilterGroup(vec![])),
+                writer: writer.into(),
+                secrets: Secrets::default(),
+                mode: GatherMode::Collect,
+                additional_logs: Vec::default(),
+                duration: "1m".try_into().unwrap(),
+                logs_since: None,
+                systemd_units: Vec::default(),
+                debug_pod: DebugPod::default(),
+                disable_additional_logs: false,
+                extension: Extension::Yaml,
+            },
+            LogSelection::Previous,
+        );
+
+        let collected: Vec<_> = logs
+            .representations(&pod)
+            .await
+            .expect("Succeed")
+            .iter()
+            .map(|repr| (repr.path().to_string(), repr.data().to_string()))
+            .collect();
+
+        let expected = ["init", "app", "debugger"].map(|container| {
+            (
+                format!("namespaces/default/v1/pod/test/{container}/previous.log"),
+                format!("log of {container}"),
+            )
+        });
+        assert_eq!(collected, expected);
     }
 
     #[tokio::test]
