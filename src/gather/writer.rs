@@ -315,7 +315,7 @@ impl Writer {
             }
             Self::Gzip(Archive(archive), builder) => {
                 let mut header = Header::new_gnu();
-                let size = data.len() + 1;
+                let size = data.len();
                 header.set_size(size.try_into().whatever_context("failed to convert size")?);
                 header.set_cksum();
                 header.set_mode(0o644);
@@ -749,6 +749,7 @@ mod tests {
     use std::{
         env,
         fs::{self},
+        io::Read as _,
     };
 
     use tempfile::TempDir;
@@ -815,6 +816,51 @@ mod tests {
         assert!(writer.store(&repr).await.is_ok());
         assert!(writer.finish_gzip().is_ok());
         assert!(archive.with_file_name("test.tar.gz").exists());
+    }
+
+    /// Tar pads an entry to 512 bytes, so an entry of exactly that size shows a wrong
+    /// size in the header: every entry after it is lost.
+    #[tokio::test]
+    async fn test_gzip_entries_are_readable() {
+        let tmp_dir = TempDir::new().expect("failed to create temp dir");
+        let archive = tmp_dir.path().join("test");
+        let mut writer = Writer::new(
+            &Archive::new(archive.clone()),
+            &Encoding::Gzip,
+            None,
+            None,
+            DEFAULT_OCI_BUFFER_SIZE,
+        )
+        .await
+        .expect("failed to create builder");
+
+        let expected = [100, 512, 300].map(|size| "x".repeat(size));
+        for data in &expected {
+            let name = format!("{}.yaml", data.len());
+            let repr = Representation::new()
+                .with_path(ArchivePath::Custom(name.into()))
+                .with_data(data);
+            writer.store(&repr).await.expect("failed to store");
+        }
+        writer.finish_gzip().expect("failed to finish");
+        drop(writer);
+
+        let file = fs::File::open(archive.with_extension("tar.gz")).expect("failed to open");
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+        let entries: Vec<String> = archive
+            .entries()
+            .expect("failed to read entries")
+            .map(|entry| {
+                let mut data = String::new();
+                entry
+                    .expect("failed to read entry")
+                    .read_to_string(&mut data)
+                    .expect("failed to read data");
+                data
+            })
+            .collect();
+
+        assert_eq!(entries, expected);
     }
 
     #[tokio::test]
