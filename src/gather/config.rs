@@ -850,9 +850,7 @@ mod tests {
         }
     }
 
-    // Cancelling the `HostLogs` scanner runs a `defer!` guard that calls
-    // `block_on`, which needs a second thread to make progress. Production runs a
-    // multi thread runtime, so these tests match it.
+    // Production runs a multi thread runtime, so these tests match it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_collect_timeout_writes_partial_archive() {
         let test_env = envtest::Environment::default()
@@ -888,6 +886,55 @@ mod tests {
             collected > METADATA_FILES.len(),
             "expected resources alongside the metadata, found {collected} files"
         );
+    }
+
+    /// `HostLogs` must not block the only thread of the runtime when it is cancelled.
+    #[tokio::test]
+    async fn test_collect_timeout_deletes_debug_pod_on_a_single_thread() {
+        let test_env = envtest::Environment::default()
+            .create()
+            .await
+            .expect("cluster");
+        let client = test_env.client().expect("client");
+        create_stuck_node(client.clone()).await;
+
+        let tmp_dir = TempDir::new().expect("failed to create temp dir");
+        let archive = tmp_dir.path().join("crust-gather-test");
+        let config = timed_collect_config(
+            client.clone(),
+            &archive,
+            &Encoding::Path,
+            "3s",
+            wedged_log(),
+        )
+        .await;
+
+        let pods = Api::<Pod>::namespaced(client, "default");
+        let created = async {
+            while pods
+                .get_opt("stuck-host-logs")
+                .await
+                .expect("get the debug pod")
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let (result, ()) = tokio::join!(config.collect(), created);
+        result.expect_err("the collection should hit its deadline");
+
+        timeout(Duration::from_secs(5), async {
+            while pods
+                .get_opt("stuck-host-logs")
+                .await
+                .expect("get the debug pod")
+                .is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the debug pod should be deleted");
     }
 
     /// A deadline now runs `finish()`, which calls `finish_gzip()` to write the tar
