@@ -214,11 +214,11 @@ impl Api {
         // resolve to the same registry; fail fast instead of a 401 mid-pull.
         // Each reference is also served under its own `/{repository}` server,
         // so the same repository cannot be served twice (e.g. two tags of one repo).
-        let mut registries = HashSet::new();
+        let registry = references[0].registry();
         let mut repositories = HashSet::new();
         for reference in &references {
             ensure_whatever!(
-                registries.insert(reference.registry().to_string()),
+                reference.registry() == registry,
                 "all references must use the same registry: {reference}"
             );
             ensure_whatever!(
@@ -951,6 +951,8 @@ async fn get_item(get: Path<Get>, state: web::Data<ApiState>) -> Result<JsonReso
 
 #[cfg(test)]
 mod tests {
+    use tempfile::TempDir;
+
     use super::*;
 
     #[test]
@@ -962,5 +964,46 @@ mod tests {
                 .unwrap()
                 .served_crs_only
         );
+    }
+
+    async fn serve_error(references: &[&str]) -> String {
+        let tmp_dir = TempDir::new().expect("failed to create temp dir");
+        let oci = OCISettings {
+            references: references
+                .iter()
+                .map(|r| (*r).try_into().expect("valid reference"))
+                .collect(),
+            ..Default::default()
+        };
+
+        // Nothing listens on port 1, so valid references fail on the manifest pull.
+        Api::new_oci(
+            oci,
+            Socket::default(),
+            Some(tmp_dir.path().join("kubeconfig")),
+            false,
+        )
+        .await
+        .err()
+        .expect("no registry to pull from")
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn oci_references_from_one_registry() {
+        let error = serve_error(&["127.0.0.1:1/cluster-a:v1", "127.0.0.1:1/cluster-b:v1"]).await;
+        assert!(error.contains("failed to pull image manifest"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn oci_references_from_different_registries() {
+        let error = serve_error(&["127.0.0.1:1/cluster-a:v1", "127.0.0.1:2/cluster-b:v1"]).await;
+        assert!(error.contains("must use the same registry"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn oci_references_with_duplicate_repository() {
+        let error = serve_error(&["127.0.0.1:1/cluster-a:v1", "127.0.0.1:1/cluster-a:v2"]).await;
+        assert!(error.contains("duplicate repository"), "{error}");
     }
 }
