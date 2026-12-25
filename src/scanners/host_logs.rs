@@ -25,10 +25,11 @@ use kube::{
         subresource::AttachParams,
     },
 };
-use scopeguard::defer;
+use scopeguard::{ScopeGuard, guard};
 use serde::{Serialize, Serializer};
 use snafu::{ResultExt, Snafu, Whatever};
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::Mutex;
 use tracing::instrument;
 
@@ -164,21 +165,19 @@ impl Collect<Node> for HostLogs {
         let node_name = node.name_any();
 
         let pod = Self::get_template_pod(&self.debug_pod, node_name);
-        defer! {
-            let _ = block_on(self.delete(&pod));
-        }
-        self.get_or_create(pod.clone()).await?;
+        // Only runs when the collection is cancelled, as `drop` cannot await the deletion.
+        let on_cancel = guard((self.pod_api(), pod.name_any()), |(api, name)| {
+            Self::delete_on_cancel(api, name);
+        });
 
-        let mut representations = vec![];
-        let logs = self.logs.iter().map(|l| l.path.clone()).collect();
-        representations.push(self.pod_representation(&pod, logs)?);
+        let representations = self.collect_from_pod(&pod).await;
 
-        for log in self.logs.deref() {
-            let logs = self.collect_logs(&pod, log).await?;
-            representations.extend(logs);
-        }
+        // Disarm the guard after the deletion, so that cancelling the deletion does not
+        // leave the pod behind.
+        let _ = Self::delete(&self.pod_api(), &pod.name_any()).await;
+        ScopeGuard::into_inner(on_cancel);
 
-        Ok(representations)
+        representations
     }
 
     fn get_api(&self) -> Api<Node> {
@@ -356,20 +355,49 @@ impl HostLogs {
         Ok(())
     }
 
-    #[instrument(skip_all, fields(pod_name = pod.name_any(), namespace = self.debug_pod.namespace), err)]
-    async fn delete(&self, pod: &Pod) -> Result<(), Whatever> {
-        let api: Api<Pod> = Api::namespaced(
+    fn pod_api(&self) -> Api<Pod> {
+        Api::namespaced(
             self.get_api().into(),
-            &self
-                .debug_pod
-                .namespace
-                .clone()
-                .unwrap_or_else(|| "default".to_string()),
-        );
-        api.delete(&pod.name_any(), &DeleteParams::default().grace_period(0))
+            self.debug_pod.namespace.as_deref().unwrap_or("default"),
+        )
+    }
+
+    #[instrument(skip_all, fields(pod_name = name, namespace = api.namespace()), err)]
+    async fn delete(api: &Api<Pod>, name: &str) -> Result<(), Whatever> {
+        api.delete(name, &DeleteParams::default().grace_period(0))
             .await
             .whatever_context("failed to delete pod")?;
         Ok(())
+    }
+
+    /// Deletes the debug pod of a cancelled collection.
+    ///
+    /// Blocks where another thread can drive the request, so the pod is gone before the
+    /// process exits. Blocking the only thread of a runtime would deadlock, so the deletion
+    /// runs in the background there.
+    fn delete_on_cancel(api: Api<Pod>, name: String) {
+        let delete = async move {
+            let _ = Self::delete(&api, &name).await;
+        };
+        match Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::CurrentThread => {
+                handle.spawn(delete);
+            }
+            _ => block_on(delete),
+        }
+    }
+
+    async fn collect_from_pod(&self, pod: &Pod) -> Result<Vec<Representation>, Whatever> {
+        self.get_or_create(pod.clone()).await?;
+
+        let logs = self.logs.iter().map(|l| l.path.clone()).collect();
+        let mut representations = vec![self.pod_representation(pod, logs)?];
+
+        for log in self.logs.deref() {
+            representations.extend(self.collect_logs(pod, log).await?);
+        }
+
+        Ok(representations)
     }
 
     #[instrument(skip_all, fields(pod_name = pod.name_any()), err)]
