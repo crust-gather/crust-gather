@@ -1362,9 +1362,9 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "duration-string"
-version = "0.5.3"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edbd404ab304f4426de3e981a875a77129597ce04202c9b8b4502c6f1c246809"
+checksum = "4ecfe2bef87b70d20a016485db6bbae1252a5a3682eb7bf667b0b47f9db395e2"
 dependencies = [
  "serde",
 ]
