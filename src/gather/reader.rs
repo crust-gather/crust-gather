@@ -507,10 +507,7 @@ impl NamedResourcesState {
                 .unwrap_or_else(|| version.to_string()),
             list_kind: format!("{kind}List"),
             resource: resource.resource?,
-            singular: resource
-                .singular_resource
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| kind.clone().to_lowercase()),
+            singular: kind.to_lowercase(),
             extension: self.storage.extension(),
         };
 
